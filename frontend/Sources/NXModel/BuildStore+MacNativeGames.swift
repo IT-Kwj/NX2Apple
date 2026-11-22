@@ -49,9 +49,9 @@ extension BuildStore {
         let trimmed = titleID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         hintedTitleID = trimmed.isEmpty ? nil : trimmed
         if !running,
-           buildUpstream == .macNativeGames,
+           buildUpstream.enforcedTitleIDs != nil,
            !trimmed.isEmpty,
-           !MacNativeGamesBuilder.supportsTitleID(trimmed) {
+           !buildUpstream.supportsTitleID(trimmed) {
             buildUpstream = .nxnative
         }
     }
@@ -170,9 +170,7 @@ extension BuildStore {
             }
         }
         guard !running else { return }
-        if buildUpstream == .macNativeGames && isMNGBlockedByCurrentGame {
-            buildUpstream = .nxnative
-        }
+        enforceSpecializedUpstreamsForCurrentGame()
         refreshSeenShadersInfo()
     }
 
@@ -193,7 +191,10 @@ extension BuildStore {
     }
 
     package var usesExternalUpstreamRepo: Bool {
-        (isMacNativeGamesSelected && target == BuildTarget.mac && macNativeGamesInstalled) || (isS2ArmSelected && s2armInstalled) || (isNxkitSelected && nxkitInstalled)
+        (isMacNativeGamesSelected && target == BuildTarget.mac && macNativeGamesInstalled)
+            || (isS2ArmSelected && s2armInstalled)
+            || (isNxkitSelected && nxkitInstalled)
+            || (isNxnativeVariantSelected && isUpstreamInstalled(buildUpstream))
     }
 
     func macNativeGamesProblem() -> String? {

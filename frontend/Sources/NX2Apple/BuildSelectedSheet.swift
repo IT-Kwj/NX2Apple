@@ -20,14 +20,20 @@ struct BuildSelectedSheet: View {
     var macOnlyNoteKey: String? = nil
     /// Whether the launcher currently has MacNativeGames selected as the active build engine.
     var macNativeGamesSelected: Bool = false
+    /// Active build engine selected on the Builds page (when nil, falls back to `macNativeGamesSelected`).
+    var activeUpstream: EngineUpstreamKind? = nil
     var added: (String) -> Void = { _ in }
     let close: () -> Void
     @EnvironmentObject var loc: Localizer
     @State private var selectedTarget = BuildTarget.mac
+    @State private var showTunedOnly = false
     @State private var checked: Set<UUID> = []
     @State private var icons: [UUID: NSImage] = [:]
     @EnvironmentObject private var focus: PadFocus
 
+    private var effectiveUpstream: EngineUpstreamKind {
+        activeUpstream ?? (macNativeGamesSelected ? .macNativeGames : .nxnative)
+    }
     private func available(_ game: LibraryGame) -> Bool { targets.contains { queue.canEnqueue(game.titleID, target: $0) } }
     private var canAdd: Bool { candidates.contains { checked.contains($0.id) && available($0) } }
     private var sourceGames: [LibraryGame] { library.games.filter { $0.inputs[GameLibrary.folderInput] != nil || !($0.inputs["base"] ?? []).isEmpty } }
@@ -37,7 +43,12 @@ struct BuildSelectedSheet: View {
         return loc.lang.code + "\n" + entries.joined(separator: "\n")
     }
 
-    private var candidates: [LibraryGame] { sourceGames.filter(available) }
+    private var allCandidates: [LibraryGame] { sourceGames.filter(available) }
+    private var tunedCandidatesCount: Int { allCandidates.filter { EngineUpstream.hasTunedEngine(forTitleID: $0.titleID) }.count }
+    private var candidates: [LibraryGame] {
+        guard showTunedOnly, tunedCandidatesCount > 0 else { return allCandidates }
+        return allCandidates.filter { EngineUpstream.hasTunedEngine(forTitleID: $0.titleID) }
+    }
 
     var body: some View {
         DSScrollingSheet(width: 680, height: min(720, (NSScreen.main?.visibleFrame.height ?? 800) - 80),
@@ -59,6 +70,17 @@ struct BuildSelectedSheet: View {
             if let macOnlyNoteKey {
                 Text(loc.t(macOnlyNoteKey)).font(DS.Font.callout).foregroundStyle(DS.Color.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
+            }
+            if tunedCandidatesCount > 0 {
+                LauncherSegmented(
+                    options: [
+                        ("all", loc.t("console.filter.all")),
+                        ("tuned", "\(loc.t("library.chip.tuned")) (\(tunedCandidatesCount))")
+                    ],
+                    selection: showTunedOnly ? "tuned" : "all"
+                ) { showTunedOnly = $0 == "tuned" }
+                .compactFrame(minWidth: 240)
+                .padTarget("batch.filter", scope: "batch", activate: { showTunedOnly.toggle() }, adjust: { showTunedOnly = $0 > 0 })
             }
             if candidates.isEmpty {
                 Text(loc.t(sourceGames.isEmpty ? "queue.selectEmpty" : "queue.noApplicable")).font(DS.Font.body).foregroundStyle(DS.Color.textSecondary)
@@ -132,13 +154,31 @@ struct BuildSelectedSheet: View {
     /// Returns nil when another engine is active so standard nxnative batch builds stay uncluttered.
     static func rowEngineTag(for titleID: String, selectedTarget: String, macNativeGamesSelected: Bool) -> EngineUpstreamKind? {
         guard macNativeGamesSelected, MacNativeGamesBuilder.featureEnabled else { return nil }
+        return rowEngineTag(for: titleID, selectedTarget: selectedTarget, activeUpstream: .macNativeGames)
+    }
+
+    /// Resolves the actual engine tag a row will build with when a specialized game-tuned engine is selected.
+    static func rowEngineTag(for titleID: String, selectedTarget: String, activeUpstream: EngineUpstreamKind) -> EngineUpstreamKind? {
+        guard activeUpstream.group == .gameTuned else { return nil }
+        if activeUpstream == .macNativeGames && !MacNativeGamesBuilder.featureEnabled { return nil }
         let buildsMac = selectedTarget == BuildTarget.mac || selectedTarget == "both"
-        return (buildsMac && MacNativeGamesBuilder.supportsTitleID(titleID)) ? .macNativeGames : .nxnative
+        if activeUpstream.buildsMacOnly {
+            return (buildsMac && activeUpstream.supportsTitleID(titleID)) ? activeUpstream : .nxnative
+        }
+        return activeUpstream.supportsTitleID(titleID) ? activeUpstream : .nxnative
+    }
+
+    /// Lists available tuned engines for a row when building with a general engine.
+    static func rowAvailableTunedEngines(for titleID: String, activeUpstream: EngineUpstreamKind) -> [EngineUpstreamKind] {
+        guard activeUpstream.group == .general else { return [] }
+        return EngineUpstream.tunedEngines(forTitleID: titleID, macNativeGamesEnabled: MacNativeGamesBuilder.featureEnabled)
     }
 
     /// A game of the checklist: the check (the accent when chosen), its icon, its name and the platforms it already waits for.
     private func row(_ game: LibraryGame) -> some View {
         let on = checked.contains(game.id)
+        let upstream = effectiveUpstream
+        let availableTuned = Self.rowAvailableTunedEngines(for: game.titleID, activeUpstream: upstream)
         return Button { toggle(game.id) } label: {
             HStack(spacing: DS.Space.s) {
                 Image(systemName: on ? "checkmark.square.fill" : "square").font(.system(size: 17))
@@ -156,8 +196,12 @@ struct BuildSelectedSheet: View {
                 .accessibilityHidden(true)
                 Text(game.displayName(loc.lang)).font(DS.Font.body).foregroundStyle(DS.Color.textPrimary).lineLimit(2).multilineTextAlignment(.leading)
                 Spacer(minLength: DS.Space.xs)
-                if let engineTag = Self.rowEngineTag(for: game.titleID, selectedTarget: selectedTarget, macNativeGamesSelected: macNativeGamesSelected) {
-                    DSTag(engineTag.displayName, emphasized: engineTag == .macNativeGames)
+                if let engineTag = Self.rowEngineTag(for: game.titleID, selectedTarget: selectedTarget, activeUpstream: upstream) {
+                    DSTag(engineTag.displayName, emphasized: engineTag.group == .gameTuned)
+                } else if !availableTuned.isEmpty {
+                    let label = "\(loc.t("library.chip.tuned")) \u{00b7} \(availableTuned[0].displayName)"
+                    DSTag(label, emphasized: true)
+                        .help(String(format: loc.t("library.tuned.help"), availableTuned.map(\.displayName).joined(separator: ", ")))
                 }
                 if let existing = queue.games.first(where: { $0.titleID.caseInsensitiveCompare(game.titleID) == .orderedSame }), existing.waiting || existing.running || existing.entries.contains(where: { $0.packagePending != nil }) {
                     BuildPlatformChip(targets: existing.entries.map(\.target))
